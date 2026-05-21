@@ -1054,7 +1054,11 @@ class TranscriptionSegment(BaseModel):
     @classmethod
     def validate_language(cls, v):
         """Validate that the language code is one of the accepted faster-whisper codes."""
-        if v is not None and v != "" and v not in ACCEPTED_LANGUAGE_CODES:
+        # Voxtral returns no language code; the bot forwards it as "" (or "unknown" on
+        # pre-fix bot images). Coerce both to None rather than rejecting the segment.
+        if v in (None, "", "unknown"):
+            return None
+        if v not in ACCEPTED_LANGUAGE_CODES:
             raise ValueError(f"Invalid language code '{v}'. Must be one of: {sorted(ACCEPTED_LANGUAGE_CODES)}")
         return v
 

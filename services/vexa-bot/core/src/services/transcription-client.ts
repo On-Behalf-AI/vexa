@@ -126,7 +126,7 @@ export class TranscriptionClient {
     parts.push(Buffer.from(
       `--${boundary}\r\n` +
       `Content-Disposition: form-data; name="model"\r\n\r\n` +
-      `whisper-1\r\n`
+      `voxtral-mini-2602\r\n`
     ));
 
     // Response format part
@@ -213,7 +213,8 @@ export class TranscriptionClient {
 
       return {
         text: data.text || '',
-        language: data.language || language || 'unknown',
+        // Voxtral omits the language field; emit '' (not 'unknown') so meeting-api accepts it.
+        language: data.language || language || '',
         language_probability: data.language_probability ?? 0,
         duration: data.duration || 0,
         segments: (data.segments || []).map((s: any) => ({
