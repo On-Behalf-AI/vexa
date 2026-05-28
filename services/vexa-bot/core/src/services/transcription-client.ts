@@ -145,11 +145,14 @@ export class TranscriptionClient {
       ));
     }
 
-    // Request word-level timestamps
+    // Request segment-level timestamps. Voxtral returns sentence-level
+    // segments under "segment" but one-word segments under "word", which
+    // shatters the LocalAgreement-2 stitcher (speaker-streams.ts). whisper
+    // keeps sentence segments either way, so "segment" is safe for both.
     parts.push(Buffer.from(
       `--${boundary}\r\n` +
       `Content-Disposition: form-data; name="timestamp_granularities"\r\n\r\n` +
-      `word\r\n`
+      `segment\r\n`
     ));
 
     // Max speech segment duration (controls how often Whisper splits segments)
