@@ -2,6 +2,123 @@ import { Page } from "playwright";
 import { log } from "../../utils";
 
 /**
+ * Dismiss the Teams "Want to use your camera and mic for the meeting?" prompt.
+ *
+ * This is a POST-ADMISSION nag dialog (distinct from the pre-join "Continue
+ * without audio or video" dialog handled by dismissTeamsNoMediaConfirmation in
+ * join.ts). It renders as a modal overlay (ui-dialog__overlay) that intercepts
+ * clicks on the meeting toolbar — notably blocking the "More" button needed to
+ * turn on live captions. Because Teams transcription only routes audio to the
+ * transcriber while captions are ON (see recording.ts processCaptions), a
+ * blocked captions toggle silently kills live transcription even though audio
+ * recording (a separate consumer) keeps working.
+ *
+ * Reported dismiss path: the X (close) button in the dialog's top-right corner.
+ * We try several strategies and, whenever the prompt is detected, log the
+ * dialog's button inventory + HTML so selectors can be refined from a real run
+ * if the close attempt ever misses.
+ *
+ * Returns true if the prompt was present and is now gone.
+ */
+export async function dismissTeamsCameraMicPrompt(page: Page, context: string): Promise<boolean> {
+  const promptSrc = "use your camera and mic|camera and mic for the meeting|give access to your camera|Always allow";
+
+  const promptVisible = (): Promise<boolean> =>
+    page.evaluate((src) => new RegExp(src, "i").test(document.body?.innerText || ""), promptSrc)
+      .catch(() => false);
+
+  if (!(await promptVisible())) return false;
+
+  log(`[CameraMicPrompt] Detected camera/mic prompt (${context}) — attempting dismiss`);
+
+  // Diagnostics: capture the dialog's buttons + HTML so we can refine selectors
+  // from a real run if the dismiss strategies below miss.
+  const diag = await page.evaluate((src) => {
+    const pattern = new RegExp(src, "i");
+    const dialogs = Array.from(
+      document.querySelectorAll('[role="dialog"], .ui-dialog, [class*="dialog" i]')
+    ) as HTMLElement[];
+    const target = dialogs.find((d) => pattern.test(d.innerText || "")) || null;
+    if (!target) return { found: false, buttons: [] as any[], html: "" };
+    const buttons = (Array.from(target.querySelectorAll('button, [role="button"]')) as HTMLElement[]).map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        text: (el.innerText || "").trim().slice(0, 40),
+        aria: el.getAttribute("aria-label") || "",
+        tid: el.getAttribute("data-tid") || "",
+        x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height),
+      };
+    });
+    return { found: true, buttons, html: (target.outerHTML || "").slice(0, 1500) };
+  }, promptSrc).catch(() => ({ found: false, buttons: [] as any[], html: "" }));
+
+  log(`[CameraMicPrompt] Dialog buttons: ${JSON.stringify(diag.buttons)}`);
+
+  const tryStrategy = async (label: string, fn: () => Promise<void>): Promise<boolean> => {
+    try {
+      await fn();
+      await page.waitForTimeout(600);
+      if (!(await promptVisible())) {
+        log(`[CameraMicPrompt] ✅ Dismissed (${context}, ${label})`);
+        return true;
+      }
+    } catch (err: any) {
+      log(`[CameraMicPrompt] strategy ${label} failed: ${err?.message || err}`);
+    }
+    return false;
+  };
+
+  // Strategy 1: explicit close-button selectors (the top-right X).
+  const closeSelectors = [
+    'button[aria-label="Close" i]',
+    'button[aria-label*="close" i]',
+    'button[aria-label*="dismiss" i]',
+    'button[title="Close" i]',
+    '[data-tid="closeButton"]',
+    '[role="dialog"] button[aria-label*="close" i]',
+  ];
+  for (const sel of closeSelectors) {
+    const btn = page.locator(sel).first();
+    if (await btn.isVisible().catch(() => false)) {
+      if (await tryStrategy(`selector=${sel}`, () => btn.click({ timeout: 2500, force: true }))) return true;
+    }
+  }
+
+  // Strategy 2: click the button nearest the dialog's top-right corner (the X
+  // by geometry — robust to missing aria-labels).
+  const corner = await page.evaluate((src) => {
+    const pattern = new RegExp(src, "i");
+    const dialogs = Array.from(
+      document.querySelectorAll('[role="dialog"], .ui-dialog, [class*="dialog" i]')
+    ) as HTMLElement[];
+    const target = dialogs.find((d) => pattern.test(d.innerText || ""));
+    if (!target) return null;
+    const dr = target.getBoundingClientRect();
+    let best: HTMLElement | null = null;
+    let bestScore = Infinity;
+    for (const el of Array.from(target.querySelectorAll('button, [role="button"]')) as HTMLElement[]) {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      const score = Math.abs(r.right - dr.right) + Math.abs(r.top - dr.top);
+      if (score < bestScore) { bestScore = score; best = el; }
+    }
+    if (!best) return null;
+    const r = best.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }, promptSrc).catch(() => null);
+
+  if (corner) {
+    if (await tryStrategy("corner-mouse", () => page.mouse.click(corner.x, corner.y))) return true;
+  }
+
+  // Strategy 3: Escape key.
+  if (await tryStrategy("escape", async () => { await page.keyboard.press("Escape"); })) return true;
+
+  log(`[CameraMicPrompt] ⚠️ Could not dismiss (${context}). Dialog HTML: ${diag.html || "n/a"}`);
+  return false;
+}
+
+/**
  * Enable Teams live captions for the bot's browser session.
  *
  * Captions are per-user — the bot can always enable them for itself
@@ -29,10 +146,24 @@ export async function enableTeamsLiveCaptions(page: Page): Promise<void> {
 
   try {
     // Step 1: Click "More" button in the meeting toolbar.
+    // The post-admission camera/mic prompt renders as a modal overlay that
+    // intercepts this click (the original cause of silent transcription
+    // failure). Dismiss it before — and between — click attempts.
     const moreButton = page.locator(
       '#callingButtons-showMoreBtn, button[aria-label="More"], button[aria-label="More options"]'
     ).first();
-    await moreButton.click({ timeout: 8000 });
+    let moreClicked = false;
+    for (let attempt = 1; attempt <= 3 && !moreClicked; attempt++) {
+      await dismissTeamsCameraMicPrompt(page, `before More click (attempt ${attempt})`);
+      try {
+        await moreButton.click({ timeout: 5000 });
+        moreClicked = true;
+      } catch (err: any) {
+        log(`[Captions] More click attempt ${attempt}/3 failed: ${err?.message || err}`);
+        if (attempt === 3) throw err;
+        await page.waitForTimeout(1500);
+      }
+    }
     log("[Captions] Clicked More menu");
     await page.waitForTimeout(1000);
 
