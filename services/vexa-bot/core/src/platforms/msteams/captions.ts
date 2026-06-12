@@ -70,6 +70,9 @@ export async function dismissTeamsCameraMicPrompt(page: Page, context: string): 
 
   // Strategy 1: explicit close-button selectors (the top-right X).
   const closeSelectors = [
+    // Page-level dismiss button for this exact alert — the X inside the dialog
+    // carries no aria/title/tid, so it's unreachable by labeled selectors.
+    '[data-tid="callingAlertDismissButton_AudioCapturePermissionDenied"]',
     'button[aria-label="Close" i]',
     'button[aria-label*="close" i]',
     'button[aria-label*="dismiss" i]',
