@@ -688,11 +688,6 @@ export class MeetingChatService {
             const text = el.textContent?.trim() || '';
             if (!text) return;
 
-            // Generate a unique key from content + position
-            const key = `${text}-${el.getBoundingClientRect().top}`;
-            if (seenMessages.has(key)) return;
-            seenMessages.add(key);
-
             // Find the sender name: look inside the message container, then
             // walk up a few ancestors checking previous siblings — in grouped
             // messages the author header is a SIBLING of the message node,
@@ -716,6 +711,18 @@ export class MeetingChatService {
               }
               scope = scope.parentElement;
             }
+
+            // STABLE dedup key (sender + content). The old position-based key
+            // (text + boundingRect.top) re-captured the ENTIRE history every
+            // time the panel re-rendered — each new message shifted the layout
+            // → new keys → whole chat re-emitted with fresh timestamps
+            // (observed live 2026-07-11: history echoed every few seconds,
+            // ballooning the Redis list and defeating downstream watermarks).
+            // Trade-off: a participant sending the exact same text twice is
+            // captured once — acceptable for meeting chat.
+            const key = `${sender}|${text}`;
+            if (seenMessages.has(key)) return;
+            seenMessages.add(key);
 
             try {
               (window as any).__vexaChatMessage({
