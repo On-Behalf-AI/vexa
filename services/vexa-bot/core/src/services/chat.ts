@@ -87,10 +87,22 @@ export class MeetingChatService {
     log('[Chat] Redis publisher connected');
   }
 
+  // Serialize sends: concurrent chat_send commands would type into the same
+  // input box simultaneously and interleave keystrokes into one garbled
+  // message (observed live on Teams, 2026-07-11). Each send waits for the
+  // previous one to fully type + submit before starting.
+  private sendChain: Promise<unknown> = Promise.resolve();
+
   /**
    * Send a message to the meeting chat.
    */
   async sendMessage(text: string): Promise<boolean> {
+    const run = this.sendChain.then(() => this.doSendMessage(text));
+    this.sendChain = run.catch(() => {});
+    return run;
+  }
+
+  private async doSendMessage(text: string): Promise<boolean> {
     try {
       // Track the sent text so the observer can identify bot's own messages
       // (on the bot's own browser, its messages appear without a sender header)
@@ -656,8 +668,23 @@ export class MeetingChatService {
           '[data-tid*="messageBodyContent"]'
         ];
 
+        // Author-name selectors, newest Teams DOM first. Teams moved from
+        // Fluent UI v0 (.ui-chat__messageheader__author) to Fluent v9 (fui-*)
+        // — the old selectors matched nothing and every sender came back
+        // "Unknown" (observed live 2026-07-11). Old selectors kept as fallbacks.
+        const AUTHOR_SEL = [
+          '[data-tid="message-author-name"]',
+          '[data-tid*="message-author"]',
+          '.fui-ChatMessage__author',
+          '.fui-ChatMessageCompact__author',
+          '.ui-chat__messageheader__author'
+        ].join(', ');
+
         for (const sel of messageSelectors) {
-          document.querySelectorAll(sel).forEach((el) => {
+          const els = document.querySelectorAll(sel);
+          if (!els.length) continue;
+
+          els.forEach((el) => {
             const text = el.textContent?.trim() || '';
             if (!text) return;
 
@@ -666,13 +693,28 @@ export class MeetingChatService {
             if (seenMessages.has(key)) return;
             seenMessages.add(key);
 
-            // Try to find sender name
+            // Find the sender name: look inside the message container, then
+            // walk up a few ancestors checking previous siblings — in grouped
+            // messages the author header is a SIBLING of the message node,
+            // not a descendant.
             let sender = 'Unknown';
-            const parentMsg = el.closest('[data-tid*="chat-pane-message"]') || el.parentElement;
-            if (parentMsg) {
-              const senderEl = parentMsg.querySelector('[data-tid*="message-author"]') ||
-                              parentMsg.querySelector('.ui-chat__messageheader__author');
-              if (senderEl) sender = senderEl.textContent?.trim() || 'Unknown';
+            let scope: Element | null =
+              el.closest('[data-tid*="chat-pane-message"]') || el.parentElement;
+            for (let depth = 0; depth < 4 && scope && sender === 'Unknown'; depth++) {
+              const inScope = scope.querySelector(AUTHOR_SEL);
+              if (inScope?.textContent?.trim()) {
+                sender = inScope.textContent.trim();
+                break;
+              }
+              let prev: Element | null = scope.previousElementSibling;
+              while (prev && sender === 'Unknown') {
+                const pe = prev.matches?.(AUTHOR_SEL)
+                  ? prev
+                  : prev.querySelector(AUTHOR_SEL);
+                if (pe?.textContent?.trim()) sender = pe.textContent.trim();
+                prev = prev.previousElementSibling;
+              }
+              scope = scope.parentElement;
             }
 
             try {
@@ -684,6 +726,11 @@ export class MeetingChatService {
               });
             } catch {}
           });
+
+          // One selector strategy per scan: the same message matching several
+          // selectors was captured once per selector (duplicates observed
+          // live 2026-07-11, same text 64 ms apart).
+          break;
         }
       };
 
