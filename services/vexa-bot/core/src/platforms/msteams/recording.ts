@@ -98,6 +98,8 @@ export async function startTeamsRecording(page: Page, botConfig: BotConfig): Pro
             }
 
             const combinedStream: MediaStream = await audioService.createCombinedAudioStream(mediaElements);
+            // Shared with the per-speaker live router (setupPerSpeakerAudioRouting below).
+            (window as any).__vexaCombinedStream = combinedStream;
 
             // Spin up the unified browser-side MediaRecorder pipeline.
             const pipeline = new u.BrowserMediaRecorderPipeline({
@@ -587,17 +589,25 @@ export async function startTeamsRecording(page: Page, botConfig: BotConfig): Pro
             let lastFlushedTextLength: number = 0;
 
             const setupPerSpeakerAudioRouting = () => {
-              const audioEl = document.querySelector('audio') as HTMLAudioElement | null;
-              if (!audioEl || !(audioEl.srcObject instanceof MediaStream)) {
-                (window as any).logBot?.('[Teams PerSpeaker] No audio element found, skipping per-speaker routing');
-                return;
+              // Teams spreads remote audio over several <audio> elements and the first one may
+              // carry a muted track (observed 2026-09: elements 1-2 muted, sound on 3-5). Use the
+              // recorder's combined mix (all elements, exposed at pipeline start) and keep the
+              // first-<audio> lookup only as a fallback.
+              const combined: MediaStream | null = (window as any).__vexaCombinedStream || null;
+              let stream: MediaStream | null = combined;
+              if (!stream) {
+                const audioEl = document.querySelector('audio') as HTMLAudioElement | null;
+                if (!audioEl || !(audioEl.srcObject instanceof MediaStream)) {
+                  (window as any).logBot?.('[Teams PerSpeaker] No audio element found, skipping per-speaker routing');
+                  return;
+                }
+                stream = audioEl.srcObject as MediaStream;
               }
-
-              const stream = audioEl.srcObject as MediaStream;
               if (stream.getAudioTracks().length === 0) {
                 (window as any).logBot?.('[Teams PerSpeaker] Audio stream has no tracks');
                 return;
               }
+              (window as any).logBot?.(`[Teams PerSpeaker] Audio source: ${combined ? 'combined mix' : 'first <audio> element'} (${stream.getAudioTracks().length} track(s))`);
 
               const ctx = new AudioContext({ sampleRate: 16000 });
               const source = ctx.createMediaStreamSource(stream);
