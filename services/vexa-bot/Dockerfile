@@ -4,14 +4,13 @@
 FROM --platform=linux/amd64 node:20-bullseye AS native-builder
 
 # Install build dependencies.
-# Debian 11 "bullseye" reached end-of-life (Aug 2026): its APT suites moved to
-# archive.debian.org and were removed from deb.debian.org / security.debian.org,
-# so a plain `apt-get update` now 404s. Repoint the sources to the archive and
-# skip the expired-Release date check. Base image kept at bullseye on purpose:
-# its glibc (2.31) stays compatible with the playwright:jammy runtime stage below.
-RUN sed -i -e 's|deb.debian.org/debian|archive.debian.org/debian|g' \
-           -e 's|security.debian.org/debian-security|archive.debian.org/debian-security|g' \
-           -e '/bullseye-updates/d' /etc/apt/sources.list \
+# Debian 11 "bullseye" is end-of-life: its APT suites moved to archive.debian.org
+# and were removed from deb.debian.org. On the archive only the *main* suite is
+# published with a Release file — bullseye-updates and bullseye-security are not —
+# so replace sources.list with archive main only and skip the expired-Release date
+# check. Base image kept at bullseye on purpose: its glibc (2.31) stays compatible
+# with the playwright:jammy runtime stage below.
+RUN echo 'deb http://archive.debian.org/debian bullseye main' > /etc/apt/sources.list \
     && apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y \
     build-essential \
     cmake \
